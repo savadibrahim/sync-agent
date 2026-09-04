@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sync Agent</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>Sync Agent</h1>
+  <p id="configDir" class="muted"></p>
+</header>
+
+<nav id="tabs">
+  <button class="tab active" data-panel="panel-erpnext">1. ERPNext</button>
+  <button class="tab" data-panel="panel-db">2. Local database</button>
+  <button class="tab" data-panel="panel-mappings">3. Mappings</button>
+  <button class="tab" data-panel="panel-run">4. Run</button>
+</nav>
+
+<main>
+  <section id="panel-erpnext" class="panel active">
+    <h2>ERPNext connection</h2>
+    <div class="grid">
+      <label>Site URL
+        <input id="erpUrl" type="text" placeholder="https://mysite.erpnext.com">
+      </label>
+      <label>Auth mode
+        <select id="erpAuthMode">
+          <option value="client_credentials">OAuth client credentials</option>
+          <option value="password">OAuth password grant</option>
+          <option value="api_key">API key / secret</option>
+        </select>
+      </label>
+      <label class="oauth-field">Client ID
+        <input id="erpClientId" type="text" autocomplete="off">
+      </label>
+      <label class="oauth-field">Client secret
+        <input id="erpClientSecret" type="password" autocomplete="off">
+      </label>
+      <label class="password-field">Username
+        <input id="erpUsername" type="text" autocomplete="off">
+      </label>
+      <label class="password-field">Password
+        <input id="erpPassword" type="password" autocomplete="off">
+      </label>
+      <label class="apikey-field">API key
+        <input id="erpApiKey" type="text" autocomplete="off">
+      </label>
+      <label class="apikey-field">API secret
+        <input id="erpApiSecret" type="password" autocomplete="off">
+      </label>
+    </div>
+    <div class="actions">
+      <button id="erpTest" class="secondary">Test connection</button>
+      <button id="erpSave">Save</button>
+    </div>
+    <p id="erpStatus" class="status"></p>
+  </section>
+
+  <section id="panel-db" class="panel">
+    <h2>Local database</h2>
+    <div class="grid">
+      <label>Engine
+        <select id="dbEngine">
+          <option value="sqlite">SQLite</option>
+          <option value="mssql">SQL Server</option>
+          <option value="postgres">PostgreSQL</option>
+        </select>
+      </label>
+      <label class="sqlite-field">Database file
+        <input id="dbFilePath" type="text" placeholder="C:\data\local.db">
+      </label>
+      <label class="server-field">Host
+        <input id="dbHost" type="text" placeholder="localhost">
+      </label>
+      <label class="server-field">Port
+        <input id="dbPort" type="number" placeholder="1433">
+      </label>
+      <label class="server-field">Database name
+        <input id="dbName" type="text">
+      </label>
+      <label class="server-field">User
+        <input id="dbUser" type="text" autocomplete="off">
+      </label>
+      <label class="server-field">Password
+        <input id="dbPassword" type="password" autocomplete="off">
+      </label>
+      <label>Extra options
+        <input id="dbOptions" type="text" placeholder="encrypt=disable">
+      </label>
+    </div>
+    <div class="actions">
+      <button id="dbTest" class="secondary">Test connection</button>
+      <button id="dbSave">Save</button>
+    </div>
+    <p id="dbStatus" class="status"></p>
+  </section>
+
+  <section id="panel-mappings" class="panel">
+    <h2>Table mappings</h2>
+    <div class="actions">
+      <button id="loadSchema" class="secondary">Load schema</button>
+      <button id="addMapping" class="secondary">Add mapping</button>
+      <button id="saveMappings">Save mappings</button>
+    </div>
+    <p id="schemaStatus" class="status"></p>
+    <div id="mappingList"></div>
+  </section>
+
+  <section id="panel-run" class="panel">
+    <h2>Run sync</h2>
+    <div class="actions">
+      <button id="runPull">Pull now (cloud to local)</button>
+      <button id="runPush">Push now (local to cloud)</button>
+    </div>
+    <p id="runStatus" class="status"></p>
+    <div id="runReport"></div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
