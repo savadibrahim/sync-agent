@@ -33,16 +33,17 @@ a browser.
    your site requires it, or API key/secret if no OAuth client is available.
 2. **Local database** - pick SQLite, SQL Server or PostgreSQL, fill in the
    connection details and **Test connection**.
-3. **Mappings** - press **Load schema** to fetch the DocTypes from ERPNext and
-   the tables from the local database, then add a mapping per DocType/table
-   pair:
-   - **Key column** holds the ERPNext document name on the local side. It is
-     how records are matched in both directions.
-   - **Local modified column** is optional. When set it acts as the push
-     watermark and decides last-write-wins conflicts.
-   - **Direction** limits the mapping to pull, push, or both.
-   - **Auto map matching names** adds a field row for every docfield whose name
-     matches a column.
+3. **Mappings** - two ways:
+   - **Meta-driven (recommended):** pick a DocType, optionally set the local
+     table name, then **Map from DocType meta**. Fields are matched by
+     `fieldname` → same column name (local table must already exist). Tick
+     **Also map child DocTypes** to add child mappings too.
+   - **Manual:** **Load schema**, **Add mapping**, map fields yourself (including
+     `items.field` flatten sources or a separate child DocType mapping).
+   - **Key column** holds the ERPNext document name on the local side.
+   - **Local modified column** is optional (auto-set to `modified` in meta mode).
+   - Child DocTypes need **Parent column** / **Parent DocType** / **Parent
+     fieldname** for push.
 4. **Run** - **Pull now** copies cloud changes down, **Push now** sends local
    changes up. The table below the buttons shows the last run: records read,
    written, skipped, the new watermark and any error per mapping.
@@ -58,11 +59,12 @@ a browser.
 - Writes are an update by key column followed by an insert when nothing was
   updated, so no unique index is required on the local table.
 - Server managed fields (`name`, `owner`, `creation`, `modified`, `modified_by`,
-  `docstatus`, `idx`) are never sent on a push. On a push the key column value is
-  used as the ERPNext document name, so a missing document is created with that
-  name.
-- Only flat parent documents and tables are handled. Child tables are not
-  synced.
+  `docstatus`, `idx`) are never sent on a push. Null and empty local values are
+  omitted on push so ERPNext keeps existing values (avoids `abs(None)` errors).
+- Child DocType mappings sync like parents, and also store `parent` locally.
+  Parent mappings run before child mappings on each pull.
+- Flattened child fields (`items.qty` → column) are pull-only; to push child
+  rows, map the child DocType itself.
 
 ## Settings
 
@@ -82,5 +84,7 @@ somewhere else.
 ## Not included in this version
 
 Schedules and background runs, command line sync triggers, a conflict policy
-picker, encrypted secrets, child table sync, and creating or migrating local
-tables. The agent reads and writes tables that already exist.
+picker, encrypted secrets, and creating or migrating local tables. The agent
+maps from DocType metadata and reads/writes tables that already exist. Pushing
+flattened child fields from a parent mapping is not supported — map the child
+DocType for push.

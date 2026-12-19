@@ -98,17 +98,39 @@ button:disabled { opacity: 0.55; cursor: default; }
   margin-top: 16px;
 }
 
+.child-tables { margin-top: 18px; }
+.child-tables > h4 { margin: 0; font-size: 13px; color: var(--muted); font-weight: 600; }
+.mapping .mapping { margin-top: 10px; background: #f8f9fb; }
+
 .mapping-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 14px;
+}
+
+.mapping.open .mapping-head { margin-bottom: 14px; }
+
+button.fold {
+  background: none;
+  color: var(--text);
+  border: none;
+  padding: 0;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+}
+
+button.fold .chevron {
+  display: inline-block;
+  width: 1em;
+  color: var(--muted);
+  font-weight: 400;
 }
 
 .field-rows { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 
-.field-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: center; }
+.field-row { display: grid; grid-template-columns: 1.4fr 1fr 0.8fr auto; gap: 8px; align-items: center; }
 
 .table-scroll { overflow-x: auto; }
 table { width: 100%; min-width: 760px; border-collapse: collapse; margin-top: 14px; font-size: 13px; }
@@ -124,3 +146,7 @@ th:last-child, td:last-child { white-space: normal; min-width: 240px; }
 td.error { color: var(--err); overflow-wrap: anywhere; }
 
 .hidden { display: none !important; }
+
+h2.run-heading { margin-top: 22px; font-size: 15px; }
+.record-list { max-height: 220px; overflow: auto; margin: 6px 0 0; padding-left: 18px; }
+.record-list li { margin: 2px 0; }

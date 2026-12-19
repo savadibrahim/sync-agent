@@ -15,6 +15,7 @@ import (
 	"github.com/savad/sync-agent/internal/config"
 	"github.com/savad/sync-agent/internal/db"
 	"github.com/savad/sync-agent/internal/erpnext"
+	metamap "github.com/savad/sync-agent/internal/mapping"
 	syncengine "github.com/savad/sync-agent/internal/sync"
 )
 
@@ -48,6 +49,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/db/tables", s.handleTables)
 	mux.HandleFunc("/api/db/columns", s.handleColumns)
 	mux.HandleFunc("/api/mappings", s.handleMappings)
+	mux.HandleFunc("/api/meta/ensure", s.handleEnsureFromMeta)
 	mux.HandleFunc("/api/sync/pull", s.handleSync(config.DirectionPull))
 	mux.HandleFunc("/api/sync/push", s.handleSync(config.DirectionPush))
 	return mux
@@ -64,7 +66,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, err)
 		return
 	}
-	lastRun, err := s.store.LastRun()
+	runs, err := s.store.RunHistory()
 	if err != nil {
 		fail(w, http.StatusInternalServerError, err)
 		return
@@ -76,7 +78,8 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"ok":         true,
 		"agent":      agent,
 		"mappings":   mappings,
-		"last_run":   lastRun,
+		"runs":       runs,
+		"local_rows": s.localRows(r.Context(), agent, mappings),
 		"config_dir": s.store.Dir(),
 		"running":    s.isRunning(),
 	})
@@ -190,12 +193,18 @@ func (s *Server) handleDocFields(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	fields, err := client.Fields(ctx, doctype)
+	meta, err := client.Meta(ctx, doctype)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
-	send(w, map[string]any{"ok": true, "fields": fields})
+	send(w, map[string]any{
+		"ok":           true,
+		"fields":       meta.Fields,
+		"child_tables": meta.ChildTables,
+		"istable":      meta.IsTable,
+		"name":         meta.Name,
+	})
 }
 
 func (s *Server) handleTables(w http.ResponseWriter, r *http.Request) {
@@ -265,6 +274,115 @@ func (s *Server) handleMappings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleEnsureFromMeta builds mappings from DocType metadata (fieldname =
+// column) and merges them into the store. Local tables are not created.
+func (s *Server) handleEnsureFromMeta(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		fail(w, http.StatusMethodNotAllowed, fmt.Errorf("use POST"))
+		return
+	}
+	var req struct {
+		Doctype            string `json:"doctype"`
+		Table              string `json:"table"`
+		ParentType         string `json:"parent_type"`
+		ParentField        string `json:"parent_field"`
+		IncludeChildTables bool   `json:"include_child_tables"`
+		Direction          string `json:"direction"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		fail(w, http.StatusBadRequest, fmt.Errorf("invalid payload: %w", err))
+		return
+	}
+	if req.Doctype == "" {
+		fail(w, http.StatusBadRequest, fmt.Errorf("doctype is required"))
+		return
+	}
+
+	client, err := s.client()
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+
+	meta, err := client.Meta(ctx, req.Doctype)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+
+	type mapped struct {
+		Mapping config.Mapping `json:"mapping"`
+		Table   string         `json:"table"`
+		Fields  int            `json:"fields"`
+	}
+	var created []mapped
+
+	mapOne := func(m erpnext.DocTypeMeta, table, parentType, parentField string) error {
+		built, err := metamap.FromMeta(m, table, parentType, parentField)
+		if err != nil {
+			return err
+		}
+		if req.Direction != "" {
+			built.Direction = req.Direction
+		}
+		created = append(created, mapped{Mapping: built, Table: built.Table, Fields: len(built.Fields)})
+		return nil
+	}
+
+	if err := mapOne(meta, req.Table, req.ParentType, req.ParentField); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+
+	if req.IncludeChildTables {
+		for _, child := range meta.ChildTables {
+			if child.Options == "" {
+				continue
+			}
+			childMeta, err := client.Meta(ctx, child.Options)
+			if err != nil {
+				fail(w, http.StatusBadGateway, fmt.Errorf("child %s: %w", child.Options, err))
+				return
+			}
+			if err := mapOne(childMeta, "", meta.Name, child.Fieldname); err != nil {
+				fail(w, http.StatusBadRequest, fmt.Errorf("child %s: %w", child.Options, err))
+				return
+			}
+		}
+	}
+
+	existing, err := s.store.Mappings()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	byName := map[string]int{}
+	for i, m := range existing {
+		byName[m.Name] = i
+	}
+	for _, one := range created {
+		if i, ok := byName[one.Mapping.Name]; ok {
+			existing[i] = one.Mapping
+		} else {
+			existing = append(existing, one.Mapping)
+			byName[one.Mapping.Name] = len(existing) - 1
+		}
+	}
+	if err := s.store.SaveMappings(existing); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+
+	send(w, map[string]any{
+		"ok":       true,
+		"created":  created,
+		"mappings": existing,
+		"message":  fmt.Sprintf("Mapped %d DocType(s) from metadata (fieldname = column)", len(created)),
+	})
+}
+
 func (s *Server) handleSync(direction string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -280,12 +398,69 @@ func (s *Server) handleSync(direction string) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 		defer cancel()
 		report, err := syncengine.Run(ctx, s.store, direction)
+		runs, histErr := s.store.RunHistory()
+		if histErr != nil && err == nil {
+			err = histErr
+		}
+		agent, agentErr := s.store.Agent()
+		mappings, mapErr := s.store.Mappings()
+		var rows []localRow
+		if agentErr == nil && mapErr == nil {
+			rows = s.localRows(r.Context(), agent, mappings)
+		}
 		if err != nil {
-			send(w, map[string]any{"ok": false, "error": err.Error(), "last_run": report})
+			send(w, map[string]any{"ok": false, "error": err.Error(), "last_run": report, "runs": runs, "local_rows": rows})
 			return
 		}
-		send(w, map[string]any{"ok": true, "last_run": report})
+		send(w, map[string]any{"ok": true, "last_run": report, "runs": runs, "local_rows": rows})
 	}
+}
+
+type localRow struct {
+	Mapping string   `json:"mapping"`
+	Doctype string   `json:"doctype"`
+	Table   string   `json:"table"`
+	Match   string   `json:"match"`
+	Count   int      `json:"count"`
+	Names   []string `json:"names"`
+}
+
+func (s *Server) localRows(ctx context.Context, agent config.Agent, mappings []config.Mapping) []localRow {
+	if agent.Database.Engine == "" {
+		return nil
+	}
+	adapter, err := db.Open(ctx, agent.Database)
+	if err != nil {
+		return nil
+	}
+	defer adapter.Close()
+	out := []localRow{}
+	for _, m := range mappings {
+		if !m.Enabled || m.IsChild || m.Table == "" || m.KeyColumn == "" {
+			continue
+		}
+		column, value := m.LocalMatch()
+		if column == "" {
+			continue
+		}
+		names, total, err := adapter.ListKeys(ctx, m.Table, m.KeyColumn, column, value, 80)
+		if err != nil {
+			continue
+		}
+		match := ""
+		if column != "" {
+			match = column + " = " + value
+		}
+		out = append(out, localRow{
+			Mapping: m.Name,
+			Doctype: m.Doctype,
+			Table:   m.Table,
+			Match:   match,
+			Count:   total,
+			Names:   names,
+		})
+	}
+	return out
 }
 
 // erpnextSettings uses the posted settings when present, otherwise the saved ones.

@@ -105,6 +105,27 @@
       <button id="addMapping" class="secondary">Add mapping</button>
       <button id="saveMappings">Save mappings</button>
     </div>
+    <div class="grid" style="margin-top:14px">
+      <label>DocType (meta-driven)
+        <select id="metaDoctype"></select>
+      </label>
+      <label>Local table name (optional)
+        <input id="metaTable" type="text" placeholder="derived from DocType">
+      </label>
+      <label>Parent DocType (child push)
+        <input id="metaParentType" type="text" placeholder="Sales Invoice">
+      </label>
+      <label>Parent fieldname (child push)
+        <input id="metaParentField" type="text" placeholder="items">
+      </label>
+    </div>
+    <div class="actions">
+      <button id="mapFromMeta" class="secondary">Map from DocType meta</button>
+      <label style="flex-direction:row;align-items:center;gap:6px;margin:0">
+        <input id="metaIncludeChildren" type="checkbox">
+        Also map child DocTypes
+      </label>
+    </div>
     <p id="schemaStatus" class="status"></p>
     <div id="mappingList"></div>
   </section>

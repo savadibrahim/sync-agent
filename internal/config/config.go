@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -64,12 +65,25 @@ type Agent struct {
 }
 
 // FieldMap links one ERPNext docfield to one local column.
+// For child fields on a parent mapping, set ChildTable to the parent
+// Table fieldname (e.g. "items") and DocField to the child column
+// (e.g. "item_code"). Leave ChildTable empty for parent DocType fields.
 type FieldMap struct {
-	DocField string `json:"docfield"`
-	Column   string `json:"column"`
+	ChildTable string `json:"child_table,omitempty"`
+	DocField   string `json:"docfield"`
+	Column     string `json:"column"`
+	// Default is written when the ERPNext value is missing or blank.
+	// Use it for local NOT NULL columns that ERPNext does not have.
+	Default string `json:"default,omitempty"`
+	// ChildIndex selects which child row to flatten onto the same local
+	// table as the parent (0 = first row). Ignored for separate-table
+	// child DocType mappings.
+	ChildIndex int `json:"child_index,omitempty"`
 }
 
 // Mapping links one DocType to one local table.
+// Child DocTypes (istable) may use a separate local table or the same
+// table as the parent; set ParentColumn for the local parent link column.
 type Mapping struct {
 	Name string `json:"name"`
 	// Doctype is the ERPNext DocType, Table the local table.
@@ -79,10 +93,40 @@ type Mapping struct {
 	KeyColumn string `json:"key_column"`
 	// ModifiedColumn is the local timestamp column used as the push
 	// watermark and for last-write-wins comparisons. Optional.
-	ModifiedColumn string     `json:"modified_column"`
-	Direction      string     `json:"direction"`
-	Enabled        bool       `json:"enabled"`
-	Fields         []FieldMap `json:"fields"`
+	ModifiedColumn string `json:"modified_column"`
+	// IsChild is true when Doctype is a child table DocType.
+	IsChild bool `json:"is_child"`
+	// ParentColumn local column that stores ERPNext "parent" (child rows).
+	ParentColumn string `json:"parent_column"`
+	// ParentType / ParentField are required on push for child rows.
+	ParentType  string `json:"parent_type"`
+	ParentField string `json:"parent_field"`
+	// LocalFilterColumn and LocalFilterValue limit which local rows this
+	// mapping owns. Frappe Books customers are Party rows with role Customer,
+	// and suppliers are Party rows with role Supplier.
+	LocalFilterColumn string     `json:"local_filter_column,omitempty"`
+	LocalFilterValue  string     `json:"local_filter_value,omitempty"`
+	Direction         string     `json:"direction"`
+	Enabled           bool       `json:"enabled"`
+	Fields            []FieldMap `json:"fields"`
+}
+
+// LocalMatch is the column and value that identify which local rows this
+// mapping owns. Customers are Party rows with role Customer. Suppliers are
+// Party rows with role Supplier. A saved filter overrides that default.
+func (m Mapping) LocalMatch() (string, string) {
+	if m.LocalFilterColumn != "" || m.LocalFilterValue != "" {
+		return m.LocalFilterColumn, m.LocalFilterValue
+	}
+	if strings.EqualFold(m.Table, "Party") {
+		switch m.Doctype {
+		case "Customer":
+			return "role", "Customer"
+		case "Supplier":
+			return "role", "Supplier"
+		}
+	}
+	return "", ""
 }
 
 // AllowsPull reports whether the mapping takes part in pull runs.
@@ -115,8 +159,22 @@ func (m Mapping) Validate() error {
 		return fmt.Errorf("mapping %q: direction must be pull, push or both", m.Name)
 	}
 	for _, f := range m.Fields {
-		if f.DocField == "" || f.Column == "" {
-			return fmt.Errorf("mapping %q: field maps need both a docfield and a column", m.Name)
+		if f.DocField == "" && f.Default == "" {
+			return fmt.Errorf("mapping %q: each field map needs a docfield or a default", m.Name)
+		}
+		if f.Column == "" && f.Default == "" {
+			return fmt.Errorf("mapping %q: each field map needs a column or a default", m.Name)
+		}
+	}
+	if (m.LocalFilterColumn == "") != (m.LocalFilterValue == "") {
+		return fmt.Errorf("mapping %q: match column and match value must both be set", m.Name)
+	}
+	if m.IsChild {
+		if m.ParentColumn == "" {
+			return fmt.Errorf("mapping %q: parent column is required for child DocTypes", m.Name)
+		}
+		if m.AllowsPush() && (m.ParentType == "" || m.ParentField == "") {
+			return fmt.Errorf("mapping %q: parent type and parent field are required to push child rows", m.Name)
 		}
 	}
 	return nil
@@ -130,23 +188,30 @@ type Watermark struct {
 
 // MappingResult is the per mapping outcome of a sync run.
 type MappingResult struct {
-	Mapping   string `json:"mapping"`
-	Doctype   string `json:"doctype"`
-	Table     string `json:"table"`
-	Read      int    `json:"read"`
-	Written   int    `json:"written"`
-	Skipped   int    `json:"skipped"`
-	Error     string `json:"error"`
-	Watermark string `json:"watermark"`
+	Mapping   string   `json:"mapping"`
+	Doctype   string   `json:"doctype"`
+	Table     string   `json:"table"`
+	Read      int      `json:"read"`
+	Written   int      `json:"written"`
+	Skipped   int      `json:"skipped"`
+	Error     string   `json:"error"`
+	Watermark string   `json:"watermark"`
+	Records   []string `json:"records,omitempty"`
 }
 
-// RunReport is the summary of the last pull or push (lastrun.json).
+// RunReport is the summary of one pull or one push.
 type RunReport struct {
 	Direction string          `json:"direction"`
 	StartedAt string          `json:"started_at"`
 	Duration  string          `json:"duration"`
 	Results   []MappingResult `json:"results"`
 	Error     string          `json:"error"`
+}
+
+// RunHistory keeps the latest pull and the latest push so one does not erase the other.
+type RunHistory struct {
+	Pull RunReport `json:"pull"`
+	Push RunReport `json:"push"`
 }
 
 // Store reads and writes the JSON documents in the agent data directory.
@@ -237,15 +302,59 @@ func (s *Store) SaveWatermarks(w map[string]Watermark) error {
 	return s.write("watermarks.json", w)
 }
 
-// LastRun loads lastrun.json.
-func (s *Store) LastRun() (RunReport, error) {
-	var r RunReport
-	err := s.read("lastrun.json", &r)
-	return r, err
+// RunHistory loads the latest pull and push. An older lastrun.json that stored
+// only one report is kept on the matching side.
+func (s *Store) RunHistory() (RunHistory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadHistory()
 }
 
-// SaveLastRun writes lastrun.json.
-func (s *Store) SaveLastRun(r RunReport) error { return s.write("lastrun.json", r) }
+func (s *Store) loadHistory() (RunHistory, error) {
+	data, err := os.ReadFile(filepath.Join(s.dir, "lastrun.json"))
+	if os.IsNotExist(err) || len(data) == 0 {
+		return RunHistory{}, nil
+	}
+	if err != nil {
+		return RunHistory{}, fmt.Errorf("read lastrun.json: %w", err)
+	}
+	var hist RunHistory
+	if err := json.Unmarshal(data, &hist); err != nil {
+		return RunHistory{}, fmt.Errorf("parse lastrun.json: %w", err)
+	}
+	if hist.Pull.Direction == "" && hist.Push.Direction == "" {
+		var single RunReport
+		if err := json.Unmarshal(data, &single); err != nil {
+			return RunHistory{}, fmt.Errorf("parse lastrun.json: %w", err)
+		}
+		switch single.Direction {
+		case DirectionPull:
+			hist.Pull = single
+		case DirectionPush:
+			hist.Push = single
+		}
+	}
+	return hist, nil
+}
+
+// SaveLastRun stores this report as the latest pull or the latest push.
+func (s *Store) SaveLastRun(r RunReport) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hist, err := s.loadHistory()
+	if err != nil {
+		return err
+	}
+	switch r.Direction {
+	case DirectionPull:
+		hist.Pull = r
+	case DirectionPush:
+		hist.Push = r
+	default:
+		return fmt.Errorf("direction must be pull or push")
+	}
+	return s.writeUnlocked("lastrun.json", hist)
+}
 
 func (s *Store) read(name string, into any) error {
 	s.mu.Lock()
@@ -269,6 +378,10 @@ func (s *Store) read(name string, into any) error {
 func (s *Store) write(name string, value any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.writeUnlocked(name, value)
+}
+
+func (s *Store) writeUnlocked(name string, value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", name, err)

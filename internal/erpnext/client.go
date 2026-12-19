@@ -36,6 +36,29 @@ type Field struct {
 	Fieldname string `json:"fieldname"`
 	Label     string `json:"label"`
 	Fieldtype string `json:"fieldtype"`
+	// Options holds the child DocType name for Table fields.
+	Options string `json:"options,omitempty"`
+}
+
+// DocTypeInfo is a DocType entry for schema loading.
+type DocTypeInfo struct {
+	Name    string `json:"name"`
+	IsTable bool   `json:"istable"`
+}
+
+// ChildTable describes a Table field on a parent DocType.
+type ChildTable struct {
+	Fieldname string `json:"fieldname"`
+	Label     string `json:"label"`
+	Options   string `json:"options"`
+}
+
+// DocTypeMeta is the schema for one DocType used by the mapping UI.
+type DocTypeMeta struct {
+	Name        string       `json:"name"`
+	IsTable     bool         `json:"istable"`
+	Fields      []Field      `json:"fields"`
+	ChildTables []ChildTable `json:"child_tables"`
 }
 
 // Doc is a document as returned by the resource API.
@@ -75,13 +98,18 @@ func asAPIError(err error, target **APIError) bool {
 	return false
 }
 
+// LocalNumberField stores the local document number on an ERPNext document.
+// Push uses it to update the same transaction when ERPNext assigns its own name.
+const LocalNumberField = "sync_local_name"
+
 // Client talks to one ERPNext site.
 type Client struct {
 	cfg  config.ERPNext
 	http *http.Client
 
-	mu    sync.Mutex
-	token string
+	mu                sync.Mutex
+	token             string
+	localNumberFields map[string]bool
 }
 
 // New builds a client for the given settings.
@@ -116,8 +144,9 @@ func New(cfg config.ERPNext) (*Client, error) {
 		return nil, fmt.Errorf("unknown auth mode %q", cfg.AuthMode)
 	}
 	return &Client{
-		cfg:  cfg,
-		http: &http.Client{Timeout: 60 * time.Second},
+		cfg:               cfg,
+		http:              &http.Client{Timeout: 60 * time.Second},
+		localNumberFields: map[string]bool{},
 	}, nil
 }
 
@@ -136,58 +165,100 @@ func (c *Client) Test(ctx context.Context) (string, error) {
 	return out.Message, nil
 }
 
-// Doctypes lists the non child DocTypes on the site.
-func (c *Client) Doctypes(ctx context.Context) ([]string, error) {
+// Doctypes lists parent and child DocTypes on the site.
+func (c *Client) Doctypes(ctx context.Context) ([]DocTypeInfo, error) {
 	q := url.Values{}
-	q.Set("fields", `["name"]`)
-	q.Set("filters", `[["istable","=",0]]`)
+	q.Set("fields", `["name","istable"]`)
 	q.Set("limit_page_length", "0")
-	q.Set("order_by", "name asc")
+	q.Set("order_by", "istable asc, name asc")
 	body, err := c.do(ctx, http.MethodGet, "/api/resource/DocType", q, nil)
 	if err != nil {
 		return nil, err
 	}
 	var out struct {
 		Data []struct {
-			Name string `json:"name"`
+			Name    string `json:"name"`
+			IsTable int    `json:"istable"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("decode doctype list: %w", err)
 	}
-	names := make([]string, 0, len(out.Data))
+	names := make([]DocTypeInfo, 0, len(out.Data))
 	for _, d := range out.Data {
-		names = append(names, d.Name)
+		names = append(names, DocTypeInfo{Name: d.Name, IsTable: d.IsTable == 1})
 	}
 	return names, nil
 }
 
-// Fields lists the standard and custom fields of one DocType.
-func (c *Client) Fields(ctx context.Context, doctype string) ([]Field, error) {
+// Meta returns fields and child Table definitions for one DocType.
+func (c *Client) Meta(ctx context.Context, doctype string) (DocTypeMeta, error) {
 	body, err := c.do(ctx, http.MethodGet, "/api/resource/DocType/"+url.PathEscape(doctype), nil, nil)
 	if err != nil {
-		return nil, err
+		return DocTypeMeta{}, err
 	}
 	var out struct {
 		Data struct {
-			Fields []Field `json:"fields"`
+			Name    string `json:"name"`
+			IsTable int    `json:"istable"`
+			Fields  []struct {
+				Fieldname string `json:"fieldname"`
+				Label     string `json:"label"`
+				Fieldtype string `json:"fieldtype"`
+				Options   string `json:"options"`
+			} `json:"fields"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("decode doctype %s: %w", doctype, err)
+		return DocTypeMeta{}, fmt.Errorf("decode doctype %s: %w", doctype, err)
 	}
-	fields := append([]Field{}, StandardFields...)
+
+	meta := DocTypeMeta{
+		Name:    doctype,
+		IsTable: out.Data.IsTable == 1,
+		Fields:  append([]Field{}, StandardFields...),
+	}
+	if meta.IsTable {
+		meta.Fields = append(meta.Fields,
+			Field{Fieldname: "parent", Label: "Parent", Fieldtype: "Data"},
+			Field{Fieldname: "parenttype", Label: "Parent Type", Fieldtype: "Data"},
+			Field{Fieldname: "parentfield", Label: "Parent Field", Fieldtype: "Data"},
+		)
+	}
 	for _, f := range out.Data.Fields {
 		if f.Fieldname == "" {
 			continue
 		}
 		switch f.Fieldtype {
-		case "Section Break", "Column Break", "Tab Break", "HTML", "Button", "Table", "Table MultiSelect":
+		case "Section Break", "Column Break", "Tab Break", "HTML", "Button":
+			continue
+		case "Table", "Table MultiSelect":
+			if f.Options != "" {
+				meta.ChildTables = append(meta.ChildTables, ChildTable{
+					Fieldname: f.Fieldname,
+					Label:     f.Label,
+					Options:   f.Options,
+				})
+			}
 			continue
 		}
-		fields = append(fields, f)
+		meta.Fields = append(meta.Fields, Field{
+			Fieldname: f.Fieldname,
+			Label:     f.Label,
+			Fieldtype: f.Fieldtype,
+			Options:   f.Options,
+		})
 	}
-	return fields, nil
+	return meta, nil
+}
+
+// Fields lists the standard and custom fields of one DocType.
+func (c *Client) Fields(ctx context.Context, doctype string) ([]Field, error) {
+	meta, err := c.Meta(ctx, doctype)
+	if err != nil {
+		return nil, err
+	}
+	return meta.Fields, nil
 }
 
 // ListChanged returns documents modified after since, oldest first. An empty
@@ -245,9 +316,91 @@ func (c *Client) Get(ctx context.Context, doctype, name string) (Doc, bool, erro
 	return out.Data, true, nil
 }
 
+// EnsureLocalNumberField adds the Data field that holds the local document
+// number, once per DocType. A second call is a no-op.
+func (c *Client) EnsureLocalNumberField(ctx context.Context, doctype string) error {
+	c.mu.Lock()
+	ready := c.localNumberFields[doctype]
+	c.mu.Unlock()
+	if ready {
+		return nil
+	}
+	customName := doctype + "-" + LocalNumberField
+	_, found, err := c.Get(ctx, "Custom Field", customName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		_, err = c.Create(ctx, "Custom Field", Doc{
+			"dt":                 doctype,
+			"fieldname":          LocalNumberField,
+			"label":              "Local Document Number",
+			"fieldtype":          "Data",
+			"unique":             1,
+			"no_copy":            1,
+			"in_standard_filter": 1,
+			"description":        "Local document number from the sync agent. A later push updates this document instead of creating another.",
+		})
+		if err != nil && !conflict(err) {
+			return fmt.Errorf("add local document number field on %s: %w", doctype, err)
+		}
+	}
+	c.mu.Lock()
+	c.localNumberFields[doctype] = true
+	c.mu.Unlock()
+	return nil
+}
+
+// FindNameByField returns the document name whose field equals value.
+func (c *Client) FindNameByField(ctx context.Context, doctype, field, value string) (string, bool, error) {
+	filters, err := json.Marshal([][]any{{field, "=", value}})
+	if err != nil {
+		return "", false, fmt.Errorf("encode filters: %w", err)
+	}
+	q := url.Values{}
+	q.Set("filters", string(filters))
+	q.Set("fields", `["name"]`)
+	q.Set("limit_page_length", "1")
+	body, err := c.do(ctx, http.MethodGet, "/api/resource/"+url.PathEscape(doctype), q, nil)
+	if NotFound(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	var out struct {
+		Data []Doc `json:"data"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", false, fmt.Errorf("decode %s lookup: %w", doctype, err)
+	}
+	if len(out.Data) == 0 {
+		return "", false, nil
+	}
+	name, _ := out.Data[0]["name"].(string)
+	if name == "" {
+		return "", false, nil
+	}
+	return name, true, nil
+}
+
+func conflict(err error) bool {
+	var apiErr *APIError
+	if !asAPIError(err, &apiErr) {
+		return false
+	}
+	return apiErr.Status == http.StatusConflict || strings.Contains(apiErr.Message, "Duplicate")
+}
+
 // Create inserts a new document and returns it as stored.
 func (c *Client) Create(ctx context.Context, doctype string, doc Doc) (Doc, error) {
 	return c.writeDoc(ctx, http.MethodPost, "/api/resource/"+url.PathEscape(doctype), doc)
+}
+
+// Delete removes one document.
+func (c *Client) Delete(ctx context.Context, doctype, name string) error {
+	_, err := c.do(ctx, http.MethodDelete, "/api/resource/"+url.PathEscape(doctype)+"/"+url.PathEscape(name), nil, nil)
+	return err
 }
 
 // Update patches an existing document and returns it as stored.

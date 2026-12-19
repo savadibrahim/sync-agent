@@ -97,7 +97,7 @@ func (a *Adapter) ListColumns(ctx context.Context, table string) ([]Column, erro
 }
 
 // Row loads a single record by key, or reports false when it is missing.
-func (a *Adapter) Row(ctx context.Context, table, keyColumn string, key any, columns []string) (Row, bool, error) {
+func (a *Adapter) Row(ctx context.Context, table, keyColumn string, key any, columns []string, matchColumn, matchValue string) (Row, bool, error) {
 	if len(columns) == 0 {
 		return nil, false, fmt.Errorf("no columns requested from %s", table)
 	}
@@ -105,9 +105,14 @@ func (a *Adapter) Row(ctx context.Context, table, keyColumn string, key any, col
 	for _, c := range columns {
 		selected = append(selected, a.quote(c))
 	}
+	args := []any{key}
 	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s = %s",
 		strings.Join(selected, ", "), a.quote(table), a.quote(keyColumn), a.d.placeholder(1))
-	rows, err := a.db.QueryContext(ctx, query, key)
+	if matchColumn != "" && matchValue != "" {
+		query += fmt.Sprintf(" AND %s = %s", a.quote(matchColumn), a.d.placeholder(2))
+		args = append(args, matchValue)
+	}
+	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, false, fmt.Errorf("read %s: %w", table, err)
 	}
@@ -124,7 +129,7 @@ func (a *Adapter) Row(ctx context.Context, table, keyColumn string, key any, col
 
 // FetchSince reads records changed after the given watermark, oldest first.
 // When watermarkColumn is empty every record is returned, ordered by key.
-func (a *Adapter) FetchSince(ctx context.Context, table string, columns []string, watermarkColumn, keyColumn, since string, limit int) ([]Row, error) {
+func (a *Adapter) FetchSince(ctx context.Context, table string, columns []string, watermarkColumn, keyColumn, since string, limit int, matchColumn, matchValue string) ([]Row, error) {
 	if len(columns) == 0 {
 		return nil, fmt.Errorf("no columns requested from %s", table)
 	}
@@ -141,9 +146,17 @@ func (a *Adapter) FetchSince(ctx context.Context, table string, columns []string
 		args    []any
 	)
 	fmt.Fprintf(&builder, "SELECT %s FROM %s", strings.Join(selected, ", "), a.quote(table))
+	var wheres []string
 	if watermarkColumn != "" && since != "" {
-		fmt.Fprintf(&builder, " WHERE %s > %s", a.quote(watermarkColumn), a.d.placeholder(1))
+		wheres = append(wheres, fmt.Sprintf("%s > %s", a.quote(watermarkColumn), a.d.placeholder(len(args)+1)))
 		args = append(args, since)
+	}
+	if matchColumn != "" && matchValue != "" {
+		wheres = append(wheres, fmt.Sprintf("%s = %s", a.quote(matchColumn), a.d.placeholder(len(args)+1)))
+		args = append(args, matchValue)
+	}
+	if len(wheres) > 0 {
+		fmt.Fprintf(&builder, " WHERE %s", strings.Join(wheres, " AND "))
 	}
 	fmt.Fprintf(&builder, " ORDER BY %s ASC %s", a.quote(orderBy), a.d.limitClause(limit))
 	rows, err := a.db.QueryContext(ctx, builder.String(), args...)
@@ -158,14 +171,49 @@ func (a *Adapter) FetchSince(ctx context.Context, table string, columns []string
 	return out, nil
 }
 
+// ListKeys returns the key values for a table, optionally limited to rows
+// whose match column equals matchValue. total is the full count.
+func (a *Adapter) ListKeys(ctx context.Context, table, keyColumn, matchColumn, matchValue string, limit int) ([]string, int, error) {
+	args := []any{}
+	where := ""
+	if matchColumn != "" && matchValue != "" {
+		where = fmt.Sprintf(" WHERE %s = %s", a.quote(matchColumn), a.d.placeholder(1))
+		args = append(args, matchValue)
+	}
+	var total int
+	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM %s%s", a.quote(table), where)
+	if err := a.db.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count %s: %w", table, err)
+	}
+	listQuery := fmt.Sprintf("SELECT %s FROM %s%s ORDER BY %s ASC %s",
+		a.quote(keyColumn), a.quote(table), where, a.quote(keyColumn), a.d.limitClause(limit))
+	rows, err := a.db.QueryContext(ctx, listQuery, args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list %s: %w", table, err)
+	}
+	defer rows.Close()
+	names := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, 0, fmt.Errorf("list %s: %w", table, err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("list %s: %w", table, err)
+	}
+	return names, total, nil
+}
+
 // Upsert updates the record matching the key column and inserts it when the
 // update touched nothing. This works on every engine and needs no unique index.
-func (a *Adapter) Upsert(ctx context.Context, table, keyColumn string, row Row) error {
+func (a *Adapter) Upsert(ctx context.Context, table, keyColumn string, row Row, matchColumn, matchValue string) error {
 	key, ok := row[keyColumn]
 	if !ok {
 		return fmt.Errorf("row for %s is missing key column %s", table, keyColumn)
 	}
-	updated, err := a.update(ctx, table, keyColumn, key, row)
+	updated, err := a.update(ctx, table, keyColumn, key, row, matchColumn, matchValue)
 	if err != nil {
 		return err
 	}
@@ -175,7 +223,7 @@ func (a *Adapter) Upsert(ctx context.Context, table, keyColumn string, row Row) 
 	return a.insert(ctx, table, row)
 }
 
-func (a *Adapter) update(ctx context.Context, table, keyColumn string, key any, row Row) (bool, error) {
+func (a *Adapter) update(ctx context.Context, table, keyColumn string, key any, row Row, matchColumn, matchValue string) (bool, error) {
 	assignments := make([]string, 0, len(row))
 	args := make([]any, 0, len(row)+1)
 	for _, name := range sortedKeys(row) {
@@ -187,12 +235,16 @@ func (a *Adapter) update(ctx context.Context, table, keyColumn string, key any, 
 	}
 	if len(assignments) == 0 {
 		// Nothing but the key is mapped, so treat an existing row as current.
-		_, found, err := a.Row(ctx, table, keyColumn, key, []string{keyColumn})
+		_, found, err := a.Row(ctx, table, keyColumn, key, []string{keyColumn}, matchColumn, matchValue)
 		return found, err
 	}
 	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s = %s",
 		a.quote(table), strings.Join(assignments, ", "), a.quote(keyColumn), a.d.placeholder(len(args)+1))
 	args = append(args, key)
+	if matchColumn != "" && matchValue != "" {
+		query += fmt.Sprintf(" AND %s = %s", a.quote(matchColumn), a.d.placeholder(len(args)+1))
+		args = append(args, matchValue)
+	}
 	res, err := a.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return false, fmt.Errorf("update %s: %w", table, err)
@@ -200,7 +252,7 @@ func (a *Adapter) update(ctx context.Context, table, keyColumn string, key any, 
 	affected, err := res.RowsAffected()
 	if err != nil {
 		// Fall back to a lookup when the driver cannot report row counts.
-		_, found, lookupErr := a.Row(ctx, table, keyColumn, key, []string{keyColumn})
+		_, found, lookupErr := a.Row(ctx, table, keyColumn, key, []string{keyColumn}, matchColumn, matchValue)
 		if lookupErr != nil {
 			return false, lookupErr
 		}

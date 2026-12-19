@@ -65,6 +65,8 @@ func Run(ctx context.Context, store *config.Store, direction string) (config.Run
 			selected = append(selected, m)
 		}
 	}
+	// Parents first so child rows can reference an existing parent locally.
+	sortMappingsParentsFirst(selected)
 	if len(selected) == 0 {
 		report.Duration = time.Since(started).Round(time.Millisecond).String()
 		report.Error = "no enabled mappings allow this direction"
@@ -91,7 +93,7 @@ func Run(ctx context.Context, store *config.Store, direction string) (config.Run
 		if direction == config.DirectionPull {
 			next, runErr = pull(ctx, client, local, m, mark.Pull, &result)
 		} else {
-			next, runErr = push(ctx, client, local, m, mark.Push, &result)
+			next, runErr = push(ctx, client, local, selected, m, mark.Push, &result)
 		}
 		if runErr != nil {
 			result.Error = runErr.Error()
@@ -121,10 +123,29 @@ func Run(ctx context.Context, store *config.Store, direction string) (config.Run
 	return report, nil
 }
 
+func sortMappingsParentsFirst(mappings []config.Mapping) {
+	for i := 0; i < len(mappings); i++ {
+		for j := i + 1; j < len(mappings); j++ {
+			if mappings[i].IsChild && !mappings[j].IsChild {
+				mappings[i], mappings[j] = mappings[j], mappings[i]
+			}
+		}
+	}
+}
+
 // pull copies documents changed since the watermark into the local table and
 // returns the new watermark.
 func pull(ctx context.Context, client *erpnext.Client, local *db.Adapter, m config.Mapping, since string, result *config.MappingResult) (string, error) {
+	needsChildren := hasChildFieldMaps(m)
 	fields := docFields(m)
+	var selling map[string]float64
+	if m.Doctype == "Item" && mapsDocField(m, "standard_rate") {
+		loaded, err := sellingRates(ctx, client)
+		if err != nil {
+			return since, err
+		}
+		selling = loaded
+	}
 	watermark := since
 	offset := 0
 	for {
@@ -148,17 +169,27 @@ func pull(ctx context.Context, client *erpnext.Client, local *db.Adapter, m conf
 				watermark = later(watermark, cloudModified)
 				continue
 			}
-			row := db.Row{m.KeyColumn: name}
-			for _, f := range m.Fields {
-				if f.Column == m.KeyColumn {
-					continue
+			full := doc
+			applySellingRate(full, selling)
+			if needsChildren {
+				loaded, found, err := client.Get(ctx, m.Doctype, name)
+				if err != nil {
+					return watermark, err
 				}
-				row[f.Column] = forDatabase(doc[f.DocField])
+				if found {
+					full = loaded
+				}
 			}
-			if err := local.Upsert(ctx, m.Table, m.KeyColumn, row); err != nil {
+			row, err := buildLocalRow(m, full)
+			if err != nil {
+				return watermark, err
+			}
+			matchColumn, matchValue := partyMatch(m)
+			if err := local.Upsert(ctx, m.Table, m.KeyColumn, row, matchColumn, matchValue); err != nil {
 				return watermark, err
 			}
 			result.Written++
+			result.Records = append(result.Records, name)
 			watermark = later(watermark, cloudModified)
 		}
 		if len(docs) < pageSize {
@@ -171,7 +202,17 @@ func pull(ctx context.Context, client *erpnext.Client, local *db.Adapter, m conf
 
 // push sends local records changed since the watermark to ERPNext and returns
 // the new watermark.
-func push(ctx context.Context, client *erpnext.Client, local *db.Adapter, m config.Mapping, since string, result *config.MappingResult) (string, error) {
+func push(ctx context.Context, client *erpnext.Client, local *db.Adapter, siblings []config.Mapping, m config.Mapping, since string, result *config.MappingResult) (string, error) {
+	if m.IsChild {
+		// Child rows are sent inside the parent document.
+		return since, nil
+	}
+	if hasChildFieldMaps(m) {
+		return since, fmt.Errorf("push of flattened child fields on a parent mapping is not supported; map the child DocType separately to push child rows")
+	}
+	if err := client.EnsureLocalNumberField(ctx, m.Doctype); err != nil {
+		return since, err
+	}
 	columns := localColumns(m)
 	limit := pageSize
 	if m.ModifiedColumn == "" {
@@ -180,7 +221,8 @@ func push(ctx context.Context, client *erpnext.Client, local *db.Adapter, m conf
 	}
 	watermark := since
 	for {
-		rows, err := local.FetchSince(ctx, m.Table, columns, m.ModifiedColumn, m.KeyColumn, watermark, limit)
+		matchColumn, matchValue := partyMatch(m)
+		rows, err := local.FetchSince(ctx, m.Table, columns, m.ModifiedColumn, m.KeyColumn, watermark, limit, matchColumn, matchValue)
 		if err != nil {
 			return watermark, err
 		}
@@ -196,7 +238,7 @@ func push(ctx context.Context, client *erpnext.Client, local *db.Adapter, m conf
 				continue
 			}
 			localModified := asString(row[m.ModifiedColumn])
-			existing, found, err := client.Get(ctx, m.Doctype, key)
+			cloudName, existing, found, err := findByLocalNumber(ctx, client, m.Doctype, key)
 			if err != nil {
 				return watermark, err
 			}
@@ -208,20 +250,20 @@ func push(ctx context.Context, client *erpnext.Client, local *db.Adapter, m conf
 					continue
 				}
 			}
-			doc := erpnext.Doc{}
-			for _, f := range m.Fields {
-				if serverManaged[f.DocField] {
-					continue
-				}
-				doc[f.DocField] = row[f.Column]
+			doc := buildCloudDoc(m, row)
+			if err := attachChildRows(ctx, local, siblings, m, key, doc); err != nil {
+				return watermark, err
 			}
 			if len(doc) == 0 {
 				result.Skipped++
 				highest = later(highest, localModified)
 				continue
 			}
+			// The local document number is stored even when ERPNext replaces name
+			// with its own series, so the next push updates this document.
+			doc[erpnext.LocalNumberField] = key
 			if found {
-				_, err = client.Update(ctx, m.Doctype, key, doc)
+				_, err = client.Update(ctx, m.Doctype, cloudName, doc)
 			} else {
 				doc["name"] = key
 				_, err = client.Create(ctx, m.Doctype, doc)
@@ -230,6 +272,7 @@ func push(ctx context.Context, client *erpnext.Client, local *db.Adapter, m conf
 				return watermark, fmt.Errorf("%s %s: %w", m.Doctype, key, err)
 			}
 			result.Written++
+			result.Records = append(result.Records, key)
 			highest = later(highest, localModified)
 		}
 		if limit == 0 {
@@ -248,10 +291,277 @@ func push(ctx context.Context, client *erpnext.Client, local *db.Adapter, m conf
 	return watermark, nil
 }
 
+// findByLocalNumber locates the cloud document for a local key. ERPNext often
+// keeps its own series name, so the lookup also matches the stored local number.
+func findByLocalNumber(ctx context.Context, client *erpnext.Client, doctype, key string) (string, erpnext.Doc, bool, error) {
+	doc, found, err := client.Get(ctx, doctype, key)
+	if err != nil || found {
+		return key, doc, found, err
+	}
+	name, found, err := client.FindNameByField(ctx, doctype, erpnext.LocalNumberField, key)
+	if err != nil || !found {
+		return "", nil, false, err
+	}
+	doc, found, err = client.Get(ctx, doctype, name)
+	if err != nil || !found {
+		return "", nil, false, err
+	}
+	return name, doc, true, nil
+}
+
+// attachChildRows adds child-table rows, keyed by the parent's child field
+// (for example "items"), from every enabled child mapping of this DocType.
+func attachChildRows(ctx context.Context, local *db.Adapter, siblings []config.Mapping, parent config.Mapping, parentKey string, doc erpnext.Doc) error {
+	for _, child := range siblings {
+		if !child.Enabled || !child.IsChild || !child.AllowsPush() || child.ParentType != parent.Doctype || child.ParentField == "" {
+			continue
+		}
+		rows, err := local.FetchSince(ctx, child.Table, localColumns(child), "", child.KeyColumn, "", 0, "", "")
+		if err != nil {
+			return err
+		}
+		lines := make([]erpnext.Doc, 0)
+		for _, row := range rows {
+			if asString(row[child.ParentColumn]) != parentKey {
+				continue
+			}
+			line := buildCloudDoc(child, row)
+			delete(line, "parent")
+			delete(line, "parenttype")
+			delete(line, "parentfield")
+			if len(line) == 0 {
+				continue
+			}
+			lines = append(lines, line)
+		}
+		if len(lines) > 0 {
+			doc[child.ParentField] = lines
+		}
+	}
+	return nil
+}
+
+func mapsDocField(m config.Mapping, docField string) bool {
+	for _, f := range m.Fields {
+		if f.DocField == docField {
+			return true
+		}
+	}
+	return false
+}
+
+// sellingRates collects the selling price for each item. ERPNext keeps that
+// rate on Item Price; Item.standard_rate is often zero.
+func sellingRates(ctx context.Context, client *erpnext.Client) (map[string]float64, error) {
+	rates := map[string]float64{}
+	rank := map[string]int{}
+	for offset := 0; ; offset += pageSize {
+		docs, err := client.ListChanged(ctx, "Item Price", []string{"item_code", "price_list", "price_list_rate", "selling", "customer"}, "", offset, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		for _, doc := range docs {
+			considerSellingPrice(rates, rank, doc)
+		}
+		if len(docs) < pageSize {
+			break
+		}
+	}
+	return rates, nil
+}
+
+func considerSellingPrice(rates map[string]float64, rank map[string]int, doc erpnext.Doc) {
+	code := asString(doc["item_code"])
+	priority := sellingPriceRank(doc)
+	if code == "" || priority == 0 || priority < rank[code] {
+		return
+	}
+	rate, ok := asFloat(doc["price_list_rate"])
+	if !ok {
+		return
+	}
+	rates[code] = rate
+	rank[code] = priority
+}
+
+func sellingPriceRank(doc erpnext.Doc) int {
+	if !truthy(doc["selling"]) || asString(doc["customer"]) != "" {
+		return 0
+	}
+	if qty, ok := asFloat(doc["min_qty"]); ok && qty > 0 {
+		return 0
+	}
+	if asString(doc["price_list"]) == "Standard Selling" {
+		return 2
+	}
+	return 1
+}
+
+func applySellingRate(doc erpnext.Doc, rates map[string]float64) {
+	if len(rates) == 0 {
+		return
+	}
+	code := asString(doc["item_code"])
+	if code == "" {
+		code = asString(doc["name"])
+	}
+	rate, ok := rates[code]
+	if !ok {
+		return
+	}
+	doc["standard_rate"] = rate
+}
+
+func truthy(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case float64:
+		return v != 0
+	case int:
+		return v != 0
+	case string:
+		return v == "1" || strings.EqualFold(v, "true")
+	default:
+		return false
+	}
+}
+
+func asFloat(value any) (float64, bool) {
+	switch v := value.(type) {
+	case float64:
+		return v, true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case string:
+		var parsed float64
+		if _, err := fmt.Sscan(v, &parsed); err != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
+}
+
+func hasChildFieldMaps(m config.Mapping) bool {
+	for _, f := range m.Fields {
+		if f.ChildTable != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// buildLocalRow maps an ERPNext document onto a local row, including optional
+// flattened child fields (same local table as the parent).
+func buildLocalRow(m config.Mapping, doc erpnext.Doc) (db.Row, error) {
+	name, _ := doc["name"].(string)
+	row := db.Row{m.KeyColumn: name}
+	if m.IsChild && m.ParentColumn != "" {
+		if parent := asString(doc["parent"]); parent != "" {
+			row[m.ParentColumn] = parent
+		}
+	}
+	for _, f := range m.Fields {
+		if f.Column == "" || f.Column == m.KeyColumn {
+			continue
+		}
+		if f.ChildTable != "" {
+			value, ok := childFieldValue(doc, f.ChildTable, f.DocField, f.ChildIndex)
+			if chosen, keep := valueOrDefault(value, ok, f.Default); keep {
+				row[f.Column] = chosen
+			}
+			continue
+		}
+		value, exists := doc[f.DocField]
+		if chosen, keep := valueOrDefault(value, exists && f.DocField != "", f.Default); keep {
+			row[f.Column] = chosen
+		}
+	}
+	if column, value := partyMatch(m); column != "" && column != m.KeyColumn {
+		row[column] = value
+	}
+	if asString(row[m.KeyColumn]) == "" {
+		return nil, fmt.Errorf("document has no name for key column %s", m.KeyColumn)
+	}
+	return row, nil
+}
+
+func partyMatch(m config.Mapping) (string, string) {
+	return m.LocalMatch()
+}
+
+func childFieldValue(doc erpnext.Doc, tableField, docField string, index int) (any, bool) {
+	raw, ok := doc[tableField]
+	if !ok || raw == nil {
+		return nil, false
+	}
+	rows, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	if index < 0 {
+		index = 0
+	}
+	if index >= len(rows) {
+		return nil, false
+	}
+	row, ok := rows[index].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	value, exists := row[docField]
+	return value, exists
+}
+
+// buildCloudDoc builds an ERPNext update/create payload, omitting nulls and
+// empty strings so ERPNext keeps existing values (avoids abs(None) crashes).
+func buildCloudDoc(m config.Mapping, row db.Row) erpnext.Doc {
+	doc := erpnext.Doc{}
+	for _, f := range m.Fields {
+		if f.ChildTable != "" || f.DocField == "" {
+			continue
+		}
+		if serverManaged[f.DocField] {
+			continue
+		}
+		var value any
+		if f.Column != "" {
+			value = row[f.Column]
+		}
+		if isBlank(value) {
+			if f.Default != "" {
+				doc[f.DocField] = f.Default
+			}
+			continue
+		}
+		if text, ok := value.(string); ok && strings.Contains(f.DocField, "date") && len(text) > 10 && text[4] == '-' && text[10] == ' ' {
+			value = text[:10]
+		}
+		doc[f.DocField] = value
+	}
+	if m.IsChild {
+		if parent := asString(row[m.ParentColumn]); parent != "" {
+			doc["parent"] = parent
+		}
+		if m.ParentType != "" {
+			doc["parenttype"] = m.ParentType
+		}
+		if m.ParentField != "" {
+			doc["parentfield"] = m.ParentField
+		}
+	}
+	return doc
+}
+
 // localIsNewer reports whether the stored local record was changed after the
 // incoming cloud document, in which case the local copy wins.
 func localIsNewer(ctx context.Context, local *db.Adapter, m config.Mapping, key, cloudModified string) bool {
-	row, found, err := local.Row(ctx, m.Table, m.KeyColumn, key, []string{m.ModifiedColumn})
+	matchColumn, matchValue := partyMatch(m)
+	row, found, err := local.Row(ctx, m.Table, m.KeyColumn, key, []string{m.ModifiedColumn}, matchColumn, matchValue)
 	if err != nil || !found {
 		return false
 	}
@@ -271,7 +581,16 @@ func docFields(m config.Mapping) []string {
 	}
 	add("name")
 	add("modified")
+	if m.IsChild {
+		add("parent")
+		add("parenttype")
+		add("parentfield")
+	}
 	for _, f := range m.Fields {
+		if f.ChildTable != "" {
+			// Child rows are loaded via a full Get of the parent document.
+			continue
+		}
 		add(f.DocField)
 	}
 	return fields
@@ -290,16 +609,45 @@ func localColumns(m config.Mapping) []string {
 	}
 	add(m.KeyColumn)
 	add(m.ModifiedColumn)
+	add(m.ParentColumn)
 	for _, f := range m.Fields {
 		add(f.Column)
 	}
 	return columns
 }
 
+// valueOrDefault picks the ERPNext value, or the mapping default when that
+// value is missing or blank. The bool is false when nothing should be written.
+func valueOrDefault(value any, ok bool, fallback string) (any, bool) {
+	if ok && !isBlank(value) {
+		return forDatabase(value), true
+	}
+	if fallback != "" {
+		return fallback, true
+	}
+	if ok {
+		return forDatabase(value), true
+	}
+	return nil, false
+}
+
+func isBlank(value any) bool {
+	if value == nil {
+		return true
+	}
+	text, ok := value.(string)
+	return ok && strings.TrimSpace(text) == ""
+}
+
 // forDatabase flattens a JSON value into something a driver can bind.
 func forDatabase(value any) any {
 	switch v := value.(type) {
-	case nil, bool, string, float64, int64, int:
+	case string:
+		if formatted, ok := asISOTimestamp(v); ok {
+			return formatted
+		}
+		return v
+	case nil, bool, float64, int64, int:
 		return v
 	case map[string]any, []any:
 		encoded, err := json.Marshal(v)
@@ -333,6 +681,19 @@ var timeLayouts = []string{
 	"2006-01-02T15:04:05Z07:00",
 	"2006-01-02T15:04:05",
 	"2006-01-02",
+}
+
+// asISOTimestamp rewrites ERPNext's "2006-01-02 15:04:05.999999" into the
+// ISO form Frappe Books accepts for Datetime columns.
+func asISOTimestamp(value string) (string, bool) {
+	if !strings.Contains(value, " ") {
+		return "", false
+	}
+	parsed, ok := parseTime(value)
+	if !ok {
+		return "", false
+	}
+	return parsed.UTC().Format("2006-01-02T15:04:05.000Z"), true
 }
 
 func parseTime(value string) (time.Time, bool) {
